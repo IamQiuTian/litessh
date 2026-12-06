@@ -1,10 +1,12 @@
-LiteSSH 0.2.1 修复堡垒机二次验证码登录。
+LiteSSH 0.2.2 改进堡垒机密码登录和会话保活。
 
-## 修复
+## 修复与改进
 
-- 保存的 SSH 密码现在只在检测到密码提示时自动填入一次
-- 验证码、密钥口令和其他 keyboard-interactive 提示不再被 SSH AskPass 弹窗截走，全部保留在终端中直接输入
-- 兼容 `(user@host) Password:`、`user@host's password:`、`Password for user:` 和中文密码提示
+- 普通 `password` 认证现在优先于 `keyboard-interactive`：同时支持两种方式且密码登录不需要 OTP 的堡垒机，不会再无必要地要求二次验证码
+- 服务器确实要求 keyboard-interactive/OTP 时，验证码提示仍保留在终端中直接输入
+- 快速连接、保存会话和 SSH Host 别名统一默认启用 30 秒 OpenSSH 协议保活
+- 保活间隔移入会话编辑的「连接」区域，可调整或设为 0 关闭
+- 额外的 `PreferredAuthentications` 参数会覆盖 LiteSSH 的默认认证顺序
 
 ## 内容
 
@@ -16,7 +18,8 @@ LiteSSH 0.2.1 修复堡垒机二次验证码登录。
 
 ## 验证
 
-- 23 项 Swift 测试通过，新增密码提示分片、密码/验证码区分和 keyboard-interactive 提示识别测试
-- 在打包后的 macOS 应用中连接本地 keyboard-interactive SSH 服务，验证保存密码自动填入、验证码提示留在终端、输入验证码后登录成功
+- 24 项 Swift 测试通过
+- 在打包后的 macOS 应用中连接同时支持 password 与 keyboard-interactive 的本地 SSH 服务，验证保存密码自动填入后不出现 OTP、可直接登录
+- 验证显式 `PreferredAuthentications` 参数不会被默认值覆盖
 
 应用使用临时签名。首次打开时如被 Gatekeeper 拦截，请在 Finder 中右键打开，或自行使用 Developer ID 重新签名并公证。

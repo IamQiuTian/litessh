@@ -181,7 +181,7 @@ struct ConnectionLauncher: View {
             workspace.openSaved(profile)
         case .alias(let alias):
             dismiss()
-            workspace.connect(SessionProfile(host: alias, keepAliveSeconds: 0))
+            workspace.connect(SessionProfile(host: alias))
         case .address(let address):
             do {
                 let profile = try QuickConnect.parse(address)

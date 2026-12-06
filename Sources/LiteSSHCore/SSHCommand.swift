@@ -25,10 +25,35 @@ public enum SSHCommand {
         if !username.isEmpty {
             arguments += ["-l", username]
         }
-        arguments += try ShellWords.split(profile.extraArguments)
+        let extraArguments = try ShellWords.split(profile.extraArguments)
+        arguments += extraArguments
+        if !setsPreferredAuthentications(extraArguments) {
+            // OpenSSH otherwise tries keyboard-interactive before password. Put
+            // ordinary password authentication first so bastions that do not
+            // require OTP for that method do not needlessly prompt for a code.
+            arguments += [
+                "-o", "PreferredAuthentications=gssapi-with-mic,hostbased,publickey,password,keyboard-interactive",
+            ]
+        }
         // "--" keeps a host name that starts with "-" from being read as an option.
         arguments += ["--", profile.host.trimmingCharacters(in: .whitespaces)]
         return arguments
+    }
+
+    private static func setsPreferredAuthentications(_ arguments: [String]) -> Bool {
+        for (index, argument) in arguments.enumerated() {
+            let lowercased = argument.lowercased()
+            if lowercased.hasPrefix("-opreferredauthentications") {
+                return true
+            }
+            guard argument == "-o", index + 1 < arguments.count else { continue }
+            let option = arguments[index + 1].trimmingCharacters(in: .whitespaces).lowercased()
+            let key = option.split { $0 == "=" || $0 == " " || $0 == "\t" }.first
+            if key == "preferredauthentications" {
+                return true
+            }
+        }
+        return false
     }
 
     public static func expandTilde(_ path: String, homeDirectory: String = NSHomeDirectory()) -> String {

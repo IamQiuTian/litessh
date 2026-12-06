@@ -17,7 +17,7 @@ struct ProfileEditor: View {
         _profile = State(initialValue: profile)
         _port = State(initialValue: profile.port.map(String.init) ?? "")
         _keepAlive = State(initialValue: String(profile.keepAliveSeconds))
-        _showAdvanced = State(initialValue: !profile.extraArguments.isEmpty || profile.keepAliveSeconds != 30)
+        _showAdvanced = State(initialValue: !profile.extraArguments.isEmpty)
         self.isNew = isNew
         self.save = save
     }
@@ -36,6 +36,7 @@ struct ProfileEditor: View {
                     TextField("名称", text: $profile.name, prompt: Text("默认显示连接地址"))
                     TextField("分组", text: $profile.group, prompt: Text("可选"))
                     Toggle("收藏此会话", isOn: $profile.isFavorite)
+                    TextField("保活间隔（秒，0 关闭）", text: $keepAlive, prompt: Text("30"))
                 }
 
                 Section("身份验证") {
@@ -54,7 +55,6 @@ struct ProfileEditor: View {
 
                 DisclosureGroup("高级选项", isExpanded: $showAdvanced) {
                     TextField("额外 SSH 参数", text: $profile.extraArguments, prompt: Text("-J bastion"))
-                    TextField("保活间隔（秒）", text: $keepAlive, prompt: Text("0 表示关闭"))
                 }
             }
             .formStyle(.grouped)

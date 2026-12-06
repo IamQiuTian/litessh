@@ -18,6 +18,7 @@ final class QuickConnectTests: XCTestCase {
         XCTAssertEqual(profile.host, "example.com")
         XCTAssertNil(profile.port)
         XCTAssertEqual(profile.username, "")
+        XCTAssertEqual(profile.keepAliveSeconds, 30)
 
         profile = try QuickConnect.parse("root@10.0.0.5:2222")
         XCTAssertEqual(profile.username, "root")
@@ -62,13 +63,30 @@ final class SSHCommandTests: XCTestCase {
             "-i", "/Users/me/.ssh/id_ed25519",
             "-l", "ops",
             "-J", "bastion",
+            "-o", "PreferredAuthentications=gssapi-with-mic,hostbased,publickey,password,keyboard-interactive",
             "--", "db.internal",
         ])
     }
 
-    func testMinimalProfileLeavesDefaultsToSSH() throws {
+    func testMinimalProfilePrefersPasswordBeforeKeyboardInteractive() throws {
         let profile = SessionProfile(host: "myalias", keepAliveSeconds: 0)
-        XCTAssertEqual(try SSHCommand.arguments(for: profile), ["-e", "none", "--", "myalias"])
+        XCTAssertEqual(try SSHCommand.arguments(for: profile), [
+            "-e", "none",
+            "-o", "PreferredAuthentications=gssapi-with-mic,hostbased,publickey,password,keyboard-interactive",
+            "--", "myalias",
+        ])
+    }
+
+    func testExplicitAuthenticationOrderIsNotOverridden() throws {
+        let profile = SessionProfile(
+            host: "myalias",
+            extraArguments: "-o PreferredAuthentications=keyboard-interactive,password",
+            keepAliveSeconds: 0
+        )
+        let arguments = try SSHCommand.arguments(for: profile)
+        XCTAssertEqual(arguments.filter { $0.contains("PreferredAuthentications") }, [
+            "PreferredAuthentications=keyboard-interactive,password",
+        ])
     }
 
     func testValidation() {

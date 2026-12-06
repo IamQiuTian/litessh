@@ -72,14 +72,14 @@ struct ConnectionSidebar: View {
                         shelf(.aliases, title: "SSH Config", icon: "network", count: aliases.count) {
                             ForEach(aliases, id: \.self) { alias in
                                 CatalogRow(title: alias, detail: "", icon: "network") {
-                                    workspace.connect(SessionProfile(host: alias, keepAliveSeconds: 0))
+                                    workspace.connect(SessionProfile(host: alias))
                                 }
                                 .contextMenu {
                                     Button("在新标签连接") {
-                                        workspace.connect(SessionProfile(host: alias, keepAliveSeconds: 0))
+                                        workspace.connect(SessionProfile(host: alias))
                                     }
                                     Button("另存为会话…") {
-                                        edit(SessionProfile(host: alias, keepAliveSeconds: 0))
+                                        edit(SessionProfile(host: alias))
                                     }
                                 }
                             }
