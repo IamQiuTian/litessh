@@ -1,4 +1,10 @@
-LiteSSH 0.2.0 是首个公开测试版。
+LiteSSH 0.2.1 修复堡垒机二次验证码登录。
+
+## 修复
+
+- 保存的 SSH 密码现在只在检测到密码提示时自动填入一次
+- 验证码、密钥口令和其他 keyboard-interactive 提示不再被 SSH AskPass 弹窗截走，全部保留在终端中直接输入
+- 兼容 `(user@host) Password:`、`user@host's password:`、`Password for user:` 和中文密码提示
 
 ## 内容
 
@@ -10,8 +16,7 @@ LiteSSH 0.2.0 是首个公开测试版。
 
 ## 验证
 
-- 20/20 项 Swift 测试通过，包含真实回环 SSH 的 ZMODEM 双向传输
-- Apple Silicon macOS 实机验证快速连接、标签切换、查找、收藏持久化、上传、下载、取消和断开重连
-- Intel 切片已通过架构和签名校验，但未在 Intel 实机启动
+- 23 项 Swift 测试通过，新增密码提示分片、密码/验证码区分和 keyboard-interactive 提示识别测试
+- 在打包后的 macOS 应用中连接本地 keyboard-interactive SSH 服务，验证保存密码自动填入、验证码提示留在终端、输入验证码后登录成功
 
 应用使用临时签名。首次打开时如被 Gatekeeper 拦截，请在 Finder 中右键打开，或自行使用 Developer ID 重新签名并公证。

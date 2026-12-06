@@ -108,6 +108,31 @@ final class SessionStorageTests: XCTestCase {
     }
 }
 
+final class PasswordPromptDetectorTests: XCTestCase {
+    func testDetectsOpenSSHAndKeyboardInteractivePasswordPrompts() {
+        var detector = PasswordPromptDetector()
+        XCTAssertTrue(detector.scan(Array("(ops@bastion) Password: ".utf8)[...]))
+
+        detector.reset()
+        XCTAssertTrue(detector.scan(Array("ops@bastion's password:".utf8)[...]))
+
+        detector.reset()
+        XCTAssertTrue(detector.scan(Array("Password for ops: ".utf8)[...]))
+    }
+
+    func testDoesNotDetectPassphraseOrVerificationPrompts() {
+        var detector = PasswordPromptDetector()
+        XCTAssertFalse(detector.scan(Array("Enter passphrase for key '/Users/me/.ssh/id_ed25519':".utf8)[...]))
+        XCTAssertFalse(detector.scan(Array("(ops@bastion) Verification code: ".utf8)[...]))
+    }
+
+    func testDetectsPromptSplitAcrossOutputChunks() {
+        var detector = PasswordPromptDetector()
+        XCTAssertFalse(detector.scan(Array("(ops@bastion) Pass".utf8)[...]))
+        XCTAssertTrue(detector.scan(Array("word: ".utf8)[...]))
+    }
+}
+
 final class SSHConfigTests: XCTestCase {
     func testParsesConcreteHostsAndIncludes() {
         let text = """

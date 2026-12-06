@@ -8,7 +8,6 @@ import SwiftUI
 enum LiteSSHMain {
     @MainActor
     static func main() {
-        if let status = Askpass.runIfRequested() { exit(status) }
         signal(SIGPIPE, SIG_IGN)
         LiteSSHApp.main()
     }

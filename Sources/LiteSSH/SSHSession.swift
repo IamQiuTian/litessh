@@ -22,6 +22,8 @@ final class SSHSession: Identifiable, ObservableObject {
     private var transfer: ZmodemTransfer?
     private var panel: NSOpenPanel?
     private var lastProgressUpdate = DispatchTime(uptimeNanoseconds: 0)
+    private var passwordPromptDetector = PasswordPromptDetector()
+    private var injectedSavedPassword = false
 
     init(profile: SessionProfile) {
         self.profile = profile
@@ -35,9 +37,6 @@ final class SSHSession: Identifiable, ObservableObject {
         var environment = ProcessInfo.processInfo.environment
         environment["TERM"] = "xterm-256color"
         environment["COLORTERM"] = "truecolor"
-        if profile.savesPassword {
-            Askpass.configure(&environment, for: profile)
-        }
         process.startProcess(
             executable: SSHCommand.executable,
             args: arguments,
@@ -205,6 +204,14 @@ final class SSHSession: Identifiable, ObservableObject {
             window.endSheet(chooser, returnCode: .cancel)
         }
     }
+
+    private func injectSavedPasswordIfNeeded(_ output: ArraySlice<UInt8>) {
+        guard profile.savesPassword, !injectedSavedPassword, passwordPromptDetector.scan(output) else { return }
+        injectedSavedPassword = true
+        guard let password = try? PasswordStore.read(PasswordStore.account(for: profile)),
+              !password.isEmpty else { return }
+        process.send(data: Array((password + "\r").utf8)[...])
+    }
 }
 
 extension SSHSession: LocalProcessDelegate {
@@ -238,6 +245,7 @@ extension SSHSession: LocalProcessDelegate {
         } else {
             let result = detector.scan(slice)
             terminal.feed(byteArray: result.passthrough[...])
+            injectSavedPasswordIfNeeded(result.passthrough[...])
             guard !disconnected, let trigger = result.trigger else { return }
             let executable = trigger.direction == .remoteSends ? Lrzsz.receiveExecutable() : Lrzsz.sendExecutable()
             guard executable != nil else {
