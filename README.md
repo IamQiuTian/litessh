@@ -1,0 +1,39 @@
+# LiteSSH
+
+LiteSSH 是 macOS 13 及以上的原生多标签 SSH 客户端。它用 SwiftTerm 显示终端，用系统 OpenSSH 建立连接。
+
+## 构建
+
+需要 Xcode 或 Xcode Command Line Tools。开发时可以运行：
+
+```sh
+swift run LiteSSH
+```
+
+生成可通过 Finder 打开的应用：
+
+```sh
+bash scripts/package-macos.sh
+```
+
+脚本将应用和 ZIP 放在 `dist/`。加上 `--universal` 可同时构建 Apple Silicon 和 Intel 版本。生成的应用使用临时签名，分发时可按需使用自己的 Developer ID 签名并公证。
+
+## 连接
+
+- 按 `⌘K` 搜索已保存的会话和 SSH Host，或直接输入 `host`、`user@host:port`、`user@[IPv6]:port` 或 `ssh -p 2222 -J bastion user@host`。
+- 侧栏按名称、地址或分组筛选。右键可收藏、编辑或在新标签打开会话。点击已打开的会话可切回对应标签。
+- 使用 `⌘1` 到 `⌘9` 切换标签，`⌘F` 搜索终端输出。断开连接可保留当前输出，点「重新连接」在同一标签启动新连接。
+- OpenSSH 继续使用 `~/.ssh/config`、系统的密钥、ssh-agent 和主机密钥校验。
+- 勾选钥匙串选项可保存密码。OpenSSH 的密码提示与会话的用户名和主机完全匹配时，会弹窗确认是否使用已保存的密码。别名解析、跳板机和键盘交互认证可能需要手动输入。
+
+## rz / sz
+
+本机和远端都需要安装 `lrzsz`。在 macOS 上可以运行 `brew install lrzsz`。
+
+- 在远端执行 `sz 文件名`。LiteSSH 识别握手后，点状态栏里的「选择下载目录」。同名下载文件会自动改名。
+- 在远端执行 `rz`。点「选择上传文件」，或将文件拖入正在等待上传的终端。
+- 传输可从状态栏取消，也可以在终端按 Ctrl+C。
+
+## 测试
+
+`swift test` 验证 SSH 参数解析、会话配置及 ZMODEM。安装 `lrzsz` 后运行真实的双向传输和取消测试。`LITESSH_E2E_SSH_TARGET` 可指定共享本机临时目录的回环 SSH 测试连接。
