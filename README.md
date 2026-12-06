@@ -2,6 +2,10 @@
 
 LiteSSH 是 macOS 13 及以上的原生多标签 SSH 客户端。它用 SwiftTerm 显示终端，用系统 OpenSSH 建立连接。
 
+## 下载
+
+从 [GitHub Releases](https://github.com/IamQiuTian/litessh/releases/latest) 下载最新的 Universal 安装包。应用使用临时签名，首次打开时如被 Gatekeeper 拦截，请在 Finder 中右键打开。
+
 ## 构建
 
 需要 Xcode 或 Xcode Command Line Tools。开发时可以运行：

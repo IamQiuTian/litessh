@@ -1,0 +1,2 @@
+b742f3698b48cbdb38f2c9ec993aac42113106544abd5eaf759262e9cda6d956  release/LiteSSH-0.2.0-macOS-universal.zip
+0abe970388c96fa521b5a597388712fd803f2ab5fa62bdcd0020a7cbc466a69a  release/LiteSSH-0.2.0-source.zip
