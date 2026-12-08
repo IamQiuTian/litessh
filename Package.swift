@@ -24,6 +24,15 @@ targets.append(
         ]
     )
 )
+targets.append(
+    .testTarget(
+        name: "LiteSSHMacOSTests",
+        dependencies: [
+            "LiteSSHCore",
+            .product(name: "SwiftTerm", package: "SwiftTerm"),
+        ]
+    )
+)
 products.append(.executable(name: "LiteSSH", targets: ["LiteSSH"]))
 #endif
 

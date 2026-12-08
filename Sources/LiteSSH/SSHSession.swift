@@ -24,6 +24,7 @@ final class SSHSession: Identifiable, ObservableObject {
     private var lastProgressUpdate = DispatchTime(uptimeNanoseconds: 0)
     private var passwordPromptDetector = PasswordPromptDetector()
     private var injectedSavedPassword = false
+    private var processWriter: SerialFileDescriptorWriter?
 
     init(profile: SessionProfile) {
         self.profile = profile
@@ -43,7 +44,11 @@ final class SSHSession: Identifiable, ObservableObject {
             environment: environment.map { "\($0.key)=\($0.value)" },
             currentDirectory: NSHomeDirectory()
         )
-        if !process.running {
+        if process.running {
+            processWriter = SerialFileDescriptorWriter(fileDescriptor: process.childfd) { [weak self] in
+                self?.process.running ?? false
+            }
+        } else {
             processTerminated(process, exitCode: nil)
         }
     }
@@ -115,26 +120,31 @@ final class SSHSession: Identifiable, ObservableObject {
     @discardableResult
     func accept(_ files: [URL]) -> Bool {
         guard let direction = waitingFor, let first = files.first else { return false }
-        let mode: ZmodemTransfer.Mode
-        switch direction {
-        case .remoteSends:
-            mode = .receive(into: first)
-        case .remoteReceives:
-            guard files.allSatisfy({ $0.isFileURL && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
-                transferStatus = "请选择常规文件"
-                return false
-            }
-            mode = .send(files: files)
+        if direction == .remoteSends {
+            guard let transfer else { return false }
+            transfer.setDownloadDestination(first)
+            clearPending()
+            return true
+        }
+        guard files.allSatisfy({ $0.isFileURL && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
+            transferStatus = "请选择常规文件"
+            return false
         }
         let initial = pendingBytes
         clearPending()
-        let next = ZmodemTransfer(mode: mode)
+        return startTransfer(mode: .send(files: files), direction: direction, initial: initial)
+    }
+
+    private func startTransfer(mode: ZmodemTransfer.Mode, direction: ZmodemDirection, initial: [UInt8]) -> Bool {
+        let next = ZmodemTransfer(mode: mode, waitsForDownloadDestination: direction == .remoteSends)
         transfer = next
         transferring = true
         transferStatus = direction == .remoteSends ? "下载中" : "上传中"
         lastProgressUpdate = .now()
         let action = transferStatus
-        next.onSendToRemote = { [weak self] bytes in self?.process.send(data: bytes[...]) }
+        next.onSendToRemote = { [weak self] bytes in
+            self?.processWriter?.writeBlocking(bytes) ?? false
+        }
         next.onTrailingRemoteBytes = { [weak self] bytes in self?.terminal.feed(byteArray: bytes[...]) }
         next.onProgress = { [weak self] progress in
             guard let self, self.transfer?.isCancelled == false else { return }
@@ -150,6 +160,9 @@ final class SSHSession: Identifiable, ObservableObject {
             self.transferring = false
             self.transfer = nil
             self.detector = ZmodemDetector()
+            if self.waitingFor == .remoteSends {
+                self.clearPending()
+            }
             if next.isCancelled {
                 self.transferStatus = "传输已取消"
             } else if status == 0 {
@@ -166,7 +179,7 @@ final class SSHSession: Identifiable, ObservableObject {
         } catch {
             transferring = false
             transfer = nil
-            process.send(data: ZmodemDetector.cancelSequence[...])
+            writeAsyncToProcess(ZmodemDetector.cancelSequence)
             transferStatus = "无法启动传输：\(error.localizedDescription)"
             return false
         }
@@ -183,8 +196,16 @@ final class SSHSession: Identifiable, ObservableObject {
 
     private func abortPending(_ message: String) {
         clearPending()
-        process.send(data: ZmodemDetector.cancelSequence[...])
+        if let transfer {
+            transfer.cancel()
+        } else {
+            writeAsyncToProcess(ZmodemDetector.cancelSequence)
+        }
         transferStatus = message
+    }
+
+    private func writeAsyncToProcess(_ bytes: [UInt8]) {
+        processWriter?.writeAsync(bytes)
     }
 
     private func clearPending() {
@@ -203,7 +224,7 @@ final class SSHSession: Identifiable, ObservableObject {
         injectedSavedPassword = true
         guard let password = try? PasswordStore.read(PasswordStore.account(for: profile)),
               !password.isEmpty else { return }
-        process.send(data: Array((password + "\r").utf8)[...])
+        writeAsyncToProcess(Array((password + "\r").utf8))
     }
 }
 
@@ -245,6 +266,18 @@ extension SSHSession: LocalProcessDelegate {
             pendingBytes = trigger.bytes
             waitingFor = trigger.direction
             transferStatus = trigger.direction == .remoteSends ? "远端正在发送文件" : "远端正在等待文件"
+            if trigger.direction == .remoteSends {
+                // Start receiving into temporary storage immediately. The final directory is
+                // only needed when the transfer completes, so a slow directory picker cannot
+                // make the remote sz process time out while it waits for ZRINIT.
+                let temporary = FileManager.default.temporaryDirectory
+                if startTransfer(mode: .receive(into: temporary), direction: .remoteSends, initial: trigger.bytes) {
+                    pendingBytes = []
+                } else {
+                    clearPending()
+                    return
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(60)) { [weak self] in
                 guard let self, self.pendingID == request else { return }
                 self.abortPending("取消传输：文件选择超时")
@@ -264,7 +297,7 @@ extension SSHSession: TerminalViewDelegate {
         if transferring || waitingFor != nil {
             if data.elementsEqual([0x03]) { cancelTransfer() }
         } else {
-            process.send(data: data)
+            writeAsyncToProcess(Array(data))
         }
     }
 

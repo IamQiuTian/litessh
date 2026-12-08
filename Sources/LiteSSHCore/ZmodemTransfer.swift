@@ -2,7 +2,7 @@ import Foundation
 
 /// Speaks ZMODEM directly with the remote rz/sz process. Bytes from the
 /// remote are queued with `receiveFromRemote(_:)`; protocol bytes for the
-/// remote are delivered through `onSendToRemote` on `callbackQueue`.
+/// remote must be fully written by `onSendToRemote` before it returns.
 public final class ZmodemTransfer {
     public enum Mode: Equatable {
         /// Remote ran `sz`: receive files into this directory.
@@ -22,6 +22,7 @@ public final class ZmodemTransfer {
         var cancelled = false
         var finished = false
         var saveError: String?
+        var writeFailed = false
     }
 
     public let mode: Mode
@@ -50,8 +51,10 @@ public final class ZmodemTransfer {
         return state.saveError
     }
 
-    /// Bytes the local ZMODEM endpoint wants to send to the remote. Called on `callbackQueue`.
-    public var onSendToRemote: (([UInt8]) -> Void)?
+    /// Bytes the local ZMODEM endpoint wants to send to the remote. Called synchronously on the
+    /// protocol worker; the transport must write all bytes before returning so final handshake
+    /// bytes cannot still be queued when the transfer is marked finished.
+    public var onSendToRemote: (([UInt8]) -> Bool)?
     /// Terminal output that arrived after the final ZMODEM handshake.
     public var onTrailingRemoteBytes: (([UInt8]) -> Void)?
     /// Called on `callbackQueue` whenever byte counts or the status line change.
@@ -61,17 +64,21 @@ public final class ZmodemTransfer {
 
     private let input = ZmodemInput()
     private let callbackQueue: DispatchQueue
+    private let waitsForDownloadDestination: Bool
     private let lock = NSLock()
+    private let destinationCondition = NSCondition()
     private var state = TransferState()
+    private var finalDownloadDestination: URL?
     private var downloadDirectory: URL?
     private var worker: Thread?
     private lazy var wire = ZmodemWire(input: input) { [weak self] bytes in
         self?.emit(bytes)
     }
 
-    public init(mode: Mode, callbackQueue: DispatchQueue = .main) {
+    public init(mode: Mode, callbackQueue: DispatchQueue = .main, waitsForDownloadDestination: Bool = false) {
         self.mode = mode
         self.callbackQueue = callbackQueue
+        self.waitsForDownloadDestination = waitsForDownloadDestination
     }
 
     deinit {
@@ -98,7 +105,7 @@ public final class ZmodemTransfer {
         worker.start()
     }
 
-    /// Queues remote output for the protocol worker. Must be called on `callbackQueue`.
+    /// Queues remote output for the protocol worker. Thread-safe.
     public func receiveFromRemote(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
         if isFinished {
@@ -120,7 +127,27 @@ public final class ZmodemTransfer {
         onProgress?(current)
     }
 
-    /// Stops the transfer and tells the remote to abort. Must be called on `callbackQueue`.
+    /// Supplies the final directory for a download that was started before the user chose one.
+    /// The worker may already be receiving into a temporary staging directory; completion waits
+    /// for this value so slow directory selection does not make the remote sender time out.
+    public func setDownloadDestination(_ url: URL) {
+        destinationCondition.lock()
+        finalDownloadDestination = url
+        destinationCondition.broadcast()
+        destinationCondition.unlock()
+    }
+
+    private func resolvedDownloadDestination(fallback: URL) -> URL {
+        destinationCondition.lock()
+        while waitsForDownloadDestination && finalDownloadDestination == nil && !isCancelled {
+            destinationCondition.wait(until: Date().addingTimeInterval(0.25))
+        }
+        let destination = finalDownloadDestination ?? fallback
+        destinationCondition.unlock()
+        return destination
+    }
+
+    /// Stops the transfer and tells the remote to abort. Thread-safe.
     public func cancel() {
         lock.lock()
         guard !state.finished, !state.cancelled else {
@@ -152,14 +179,19 @@ public final class ZmodemTransfer {
 
     private func emit(_ bytes: [UInt8]) {
         guard !bytes.isEmpty else { return }
+        guard onSendToRemote?(bytes) == true else {
+            lock.lock()
+            state.writeFailed = true
+            lock.unlock()
+            input.close()
+            return
+        }
         lock.lock()
         state.progress.bytesToRemote += bytes.count
         let current = state.progress
         lock.unlock()
         callbackQueue.async { [weak self] in
-            guard let self else { return }
-            self.onSendToRemote?(bytes)
-            self.onProgress?(current)
+            self?.onProgress?(current)
         }
     }
 
@@ -174,6 +206,10 @@ public final class ZmodemTransfer {
     }
 
     private func throwIfCancelled() throws {
+        lock.lock()
+        let failed = state.writeFailed
+        lock.unlock()
+        if failed { throw ZmodemError.closed }
         if isCancelled { throw ZmodemError.cancelled }
     }
 
@@ -377,26 +413,29 @@ public final class ZmodemTransfer {
     private func sendFiles(_ files: [URL]) throws {
         guard !files.isEmpty else { throw ZmodemError.badFrame }
         var receiverFlags: UInt8 = 0
+        var receiverBufferLength = 0
         while true {
             try throwIfCancelled()
             let frame = try wire.readFrame()
             if frame.type == ZmodemConstants.zrinit {
                 receiverFlags = frame.flags[3]
+                receiverBufferLength = Int(frame.flags[0]) | Int(frame.flags[1]) << 8
                 break
             }
             wire.sendFrame(ZmodemConstants.zrqinit)
         }
         let useCRC32 = (receiverFlags & ZmodemConstants.canfc32) != 0
+        let subpacketSize = receiverBufferLength == 0 ? 1024 : min(8192, receiverBufferLength)
 
         for file in files {
             try throwIfCancelled()
-            _ = try sendFile(file, useCRC32: useCRC32)
+            _ = try sendFile(file, useCRC32: useCRC32, subpacketSize: subpacketSize)
         }
 
         try sayGoodbye()
     }
 
-    private func sendFile(_ file: URL, useCRC32: Bool) throws -> SendFileResult {
+    private func sendFile(_ file: URL, useCRC32: Bool, subpacketSize: Int) throws -> SendFileResult {
         let name = file.lastPathComponent
         let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
         guard let size = (attributes[.size] as? NSNumber)?.uint64Value else {
@@ -407,27 +446,34 @@ public final class ZmodemTransfer {
         let metadata = "\(size) \(String(mtime, radix: 8)) \(String(posixMode, radix: 8)) 0 0 0"
         let packet = Array(name.utf8) + [0] + Array(metadata.utf8) + [0]
 
-        while true {
+        metadataLoop: while true {
             try throwIfCancelled()
             setMessage(name)
             wire.sendFrame(ZmodemConstants.zfile, flags: [0, 0, 0, ZmodemConstants.zcbin], binary32: useCRC32)
             wire.sendSubpacket(packet, end: ZmodemConstants.zcrcw, crc32: useCRC32)
 
-            let frame = try wire.readFrame()
-            switch frame.type {
-            case ZmodemConstants.zrpos:
-                return try sendFileData(file, size: size, initialOffset: frame.count, useCRC32: useCRC32)
-            case ZmodemConstants.zskip:
-                return .skipped
-            case ZmodemConstants.zrinit, ZmodemConstants.znak:
-                continue
-            case ZmodemConstants.zcrc:
-                sendFileCRC(file, requestedLength: frame.count)
-                continue
-            case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
-                throw ZmodemError.remoteAborted
-            default:
-                continue
+            while true {
+                let frame = try wire.readFrame()
+                switch frame.type {
+                case ZmodemConstants.zrpos:
+                    return try sendFileData(file, size: size, initialOffset: frame.count, useCRC32: useCRC32, subpacketSize: subpacketSize)
+                case ZmodemConstants.zskip:
+                    return .skipped
+                case ZmodemConstants.zrinit:
+                    // rz often retries ZRINIT while the user is still choosing files. Those
+                    // duplicate headers may already be queued here; they are not a negative
+                    // answer to the ZFILE we just sent.
+                    continue
+                case ZmodemConstants.znak:
+                    continue metadataLoop
+                case ZmodemConstants.zcrc:
+                    sendFileCRC(file, requestedLength: frame.count)
+                    continue
+                case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
+                    throw ZmodemError.remoteAborted
+                default:
+                    continue
+                }
             }
         }
     }
@@ -450,7 +496,7 @@ public final class ZmodemTransfer {
         wire.sendCountedFrame(ZmodemConstants.zcrc, count: crc ^ 0xffff_ffff)
     }
 
-    private func sendFileData(_ file: URL, size: UInt64, initialOffset: UInt32, useCRC32: Bool) throws -> SendFileResult {
+    private func sendFileData(_ file: URL, size: UInt64, initialOffset: UInt32, useCRC32: Bool, subpacketSize: Int) throws -> SendFileResult {
         var offset = initialOffset
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
@@ -459,24 +505,24 @@ public final class ZmodemTransfer {
             try throwIfCancelled()
             handle.seek(toFileOffset: UInt64(offset))
             wire.sendCountedFrame(ZmodemConstants.zdata, count: offset, binary32: useCRC32)
-            var sinceAck = 0
+            var bytesSinceAck = 0
             var endedDataFrame = false
 
             while UInt64(offset) < size {
                 try throwIfCancelled()
-                let wanted = min(8192, Int(size - UInt64(offset)))
+                let wanted = min(subpacketSize, Int(size - UInt64(offset)))
                 let data = handle.readData(ofLength: wanted)
                 if data.isEmpty {
                     throw ZmodemError.badFrame
                 }
                 let bytes = [UInt8](data)
                 offset &+= UInt32(truncatingIfNeeded: bytes.count)
-                sinceAck += 1
+                bytesSinceAck += bytes.count
                 let atEOF = UInt64(offset) >= size
                 let end: UInt8
                 if atEOF {
                     end = ZmodemConstants.zcrce
-                } else if sinceAck >= 10 {
+                } else if bytesSinceAck >= 1_048_576 {
                     end = ZmodemConstants.zcrcq
                 } else {
                     end = ZmodemConstants.zcrcg
@@ -492,14 +538,12 @@ public final class ZmodemTransfer {
                 if end == ZmodemConstants.zcrcq {
                     switch try waitForDataAck(expected: offset) {
                     case .continue:
-                        sinceAck = 0
+                        bytesSinceAck = 0
                     case .resume(let position):
                         offset = position
                         continue dataLoop
                     case .skip:
                         return .skipped
-                    case .done:
-                        return .sent
                     }
                 }
             }
@@ -537,7 +581,6 @@ public final class ZmodemTransfer {
         case `continue`
         case resume(UInt32)
         case skip
-        case done
     }
 
     private func waitForDataAck(expected: UInt32) throws -> DataAck {
@@ -552,7 +595,7 @@ public final class ZmodemTransfer {
             case ZmodemConstants.zskip:
                 return .skip
             case ZmodemConstants.zrinit:
-                return .done
+                throw ZmodemError.remoteAborted
             case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
                 throw ZmodemError.remoteAborted
             default:
@@ -583,7 +626,8 @@ public final class ZmodemTransfer {
     private func finish(status: Int32) {
         var result = status
         if status == 0, !isCancelled,
-           case .receive(let destination) = mode, let staging = downloadDirectory {
+           case .receive(let fallback) = mode, let staging = downloadDirectory {
+            let destination = resolvedDownloadDestination(fallback: fallback)
             do {
                 try saveDownloads(from: staging, to: destination)
             } catch {
