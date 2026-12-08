@@ -1,8 +1,8 @@
 // swift-tools-version:5.9
 import PackageDescription
 
-// The core module (session model, ssh command line, ZMODEM detection and the
-// lrzsz bridge) only needs Foundation, so it also builds and tests on Linux.
+// The core module (session model, ssh command line and ZMODEM transfers)
+// only needs Foundation, so it also builds and tests on Linux.
 // The app itself needs AppKit/SwiftUI and is only declared on macOS.
 var targets: [Target] = [
     .target(name: "LiteSSHCore"),

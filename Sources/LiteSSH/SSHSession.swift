@@ -116,26 +116,19 @@ final class SSHSession: Identifiable, ObservableObject {
     func accept(_ files: [URL]) -> Bool {
         guard let direction = waitingFor, let first = files.first else { return false }
         let mode: ZmodemTransfer.Mode
-        let executable: URL?
         switch direction {
         case .remoteSends:
             mode = .receive(into: first)
-            executable = Lrzsz.receiveExecutable()
         case .remoteReceives:
             guard files.allSatisfy({ $0.isFileURL && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
                 transferStatus = "请选择常规文件"
                 return false
             }
             mode = .send(files: files)
-            executable = Lrzsz.sendExecutable()
-        }
-        guard let executable else {
-            abortPending("本机需要 lrzsz，请运行 brew install lrzsz")
-            return false
         }
         let initial = pendingBytes
         clearPending()
-        let next = ZmodemTransfer(mode: mode, executable: executable)
+        let next = ZmodemTransfer(mode: mode)
         transfer = next
         transferring = true
         transferStatus = direction == .remoteSends ? "下载中" : "上传中"
@@ -174,7 +167,7 @@ final class SSHSession: Identifiable, ObservableObject {
             transferring = false
             transfer = nil
             process.send(data: ZmodemDetector.cancelSequence[...])
-            transferStatus = "无法启动 lrzsz：\(error.localizedDescription)"
+            transferStatus = "无法启动传输：\(error.localizedDescription)"
             return false
         }
     }
@@ -247,11 +240,6 @@ extension SSHSession: LocalProcessDelegate {
             terminal.feed(byteArray: result.passthrough[...])
             injectSavedPasswordIfNeeded(result.passthrough[...])
             guard !disconnected, let trigger = result.trigger else { return }
-            let executable = trigger.direction == .remoteSends ? Lrzsz.receiveExecutable() : Lrzsz.sendExecutable()
-            guard executable != nil else {
-                abortPending("本机需要 lrzsz，请运行 brew install lrzsz")
-                return
-            }
             let request = UUID()
             pendingID = request
             pendingBytes = trigger.bytes

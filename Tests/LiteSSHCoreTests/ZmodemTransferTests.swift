@@ -3,15 +3,14 @@ import XCTest
 @testable import LiteSSHCore
 
 /// Plays the part of the terminal: reads a "remote" process's output, looks
-/// for a ZMODEM start with `ZmodemDetector`, then bridges the remote with a
-/// local rz/sz through `ZmodemTransfer`, the same way the app does with ssh.
+/// for a ZMODEM start with `ZmodemDetector`, then bridges the remote with
+/// the built-in `ZmodemTransfer`, the same way the app does with ssh.
 private final class TerminalBridge {
     let queue = DispatchQueue(label: "LiteSSH.tests.bridge")
     let remote: Process
     let remoteInput = Pipe()
     let remoteOutput = Pipe()
     let modeFor: (ZmodemDirection) -> ZmodemTransfer.Mode
-    let executableFor: (ZmodemDirection) -> URL
     var detector = ZmodemDetector()
     var transfer: ZmodemTransfer?
     var terminalText: [UInt8] = []
@@ -20,10 +19,9 @@ private final class TerminalBridge {
     let transferDone = DispatchSemaphore(value: 0)
     let remoteDone = DispatchSemaphore(value: 0)
 
-    init(remote: Process, modeFor: @escaping (ZmodemDirection) -> ZmodemTransfer.Mode, executableFor: @escaping (ZmodemDirection) -> URL) {
+    init(remote: Process, modeFor: @escaping (ZmodemDirection) -> ZmodemTransfer.Mode) {
         self.remote = remote
         self.modeFor = modeFor
-        self.executableFor = executableFor
         remote.standardInput = remoteInput
         remote.standardOutput = remoteOutput
         remote.standardError = FileHandle.standardError
@@ -51,7 +49,7 @@ private final class TerminalBridge {
         guard let trigger = result.trigger else {
             return
         }
-        let transfer = ZmodemTransfer(mode: modeFor(trigger.direction), executable: executableFor(trigger.direction), callbackQueue: queue)
+        let transfer = ZmodemTransfer(mode: modeFor(trigger.direction), callbackQueue: queue)
         let input = remoteInput.fileHandleForWriting
         transfer.onSendToRemote = { bytes in try? input.write(contentsOf: Data(bytes)) }
         transfer.onTrailingRemoteBytes = { [weak self] bytes in self?.terminalText += bytes }
@@ -65,8 +63,33 @@ private final class TerminalBridge {
         do {
             try transfer.start(initialRemoteBytes: trigger.bytes)
         } catch {
-            XCTFail("could not start local lrzsz: \(error)")
+            XCTFail("could not start ZMODEM transfer: \(error)")
         }
+    }
+}
+
+private enum TestLrzsz {
+    static func receiveExecutable() -> URL? {
+        executable(environment: "LITESSH_TEST_LRZ", names: ["rz", "lrz"])
+    }
+
+    static func sendExecutable() -> URL? {
+        executable(environment: "LITESSH_TEST_LSZ", names: ["sz", "lsz"])
+    }
+
+    private static func executable(environment: String, names: [String]) -> URL? {
+        if let path = ProcessInfo.processInfo.environment[environment], FileManager.default.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        for directory in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"] {
+            for name in names {
+                let path = directory + "/" + name
+                if FileManager.default.isExecutableFile(atPath: path) {
+                    return URL(fileURLWithPath: path)
+                }
+            }
+        }
+        return nil
     }
 }
 
@@ -75,8 +98,8 @@ final class ZmodemTransferTests: XCTestCase {
 
     override func setUpWithError() throws {
         signal(SIGPIPE, SIG_IGN)
-        guard Lrzsz.receiveExecutable() != nil, Lrzsz.sendExecutable() != nil else {
-            throw XCTSkip("lrzsz is not installed")
+        guard TestLrzsz.receiveExecutable() != nil, TestLrzsz.sendExecutable() != nil else {
+            throw XCTSkip("lrzsz test peer is not installed")
         }
         workDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("litessh-zmodem-\(UUID())")
         try FileManager.default.createDirectory(at: workDirectory.appendingPathComponent("remote"), withIntermediateDirectories: true)
@@ -138,14 +161,13 @@ final class ZmodemTransferTests: XCTestCase {
         // A file with the same name already exists locally and must be preserved.
         try Data("keep me".utf8).write(to: localDirectory.appendingPathComponent("report.bin"))
 
-        let remote = lrzszProcess(Lrzsz.sendExecutable()!, arguments: ["report.bin"], directory: remoteDirectory)
+        let remote = lrzszProcess(TestLrzsz.sendExecutable()!, arguments: ["report.bin"], directory: remoteDirectory)
         let bridge = TerminalBridge(
             remote: remote,
             modeFor: { direction in
                 XCTAssertEqual(direction, .remoteSends)
                 return .receive(into: localDirectory)
-            },
-            executableFor: { _ in Lrzsz.receiveExecutable()! }
+            }
         )
         try runBridge(bridge)
 
@@ -159,20 +181,48 @@ final class ZmodemTransferTests: XCTestCase {
         XCTAssertGreaterThan(bridge.lastProgress.bytesFromRemote, original.count)
     }
 
+    func testDownloadMultipleFilesFromRemoteSz() throws {
+        let remoteDirectory = workDirectory.appendingPathComponent("remote")
+        let localDirectory = workDirectory.appendingPathComponent("local")
+        let first = try makeTestFile(at: remoteDirectory.appendingPathComponent("one.bin"), size: 200_000)
+        let second = try makeTestFile(at: remoteDirectory.appendingPathComponent("两 .bin"), size: 1000)
+        try Data().write(to: remoteDirectory.appendingPathComponent("empty.bin"))
+
+        let remote = lrzszProcess(TestLrzsz.sendExecutable()!, arguments: ["one.bin", "两 .bin", "empty.bin"], directory: remoteDirectory)
+        let bridge = TerminalBridge(
+            remote: remote,
+            modeFor: { direction in
+                XCTAssertEqual(direction, .remoteSends)
+                return .receive(into: localDirectory)
+            }
+        )
+        try runBridge(bridge)
+
+        XCTAssertEqual(bridge.transferStatus, 0)
+        XCTAssertEqual(remote.terminationStatus, 0)
+        XCTAssertEqual(try Data(contentsOf: localDirectory.appendingPathComponent("one.bin")), first)
+        XCTAssertEqual(try Data(contentsOf: localDirectory.appendingPathComponent("两 .bin")), second)
+        XCTAssertEqual(try Data(contentsOf: localDirectory.appendingPathComponent("empty.bin")), Data())
+    }
+
     func testUploadToRemoteRz() throws {
         let remoteDirectory = workDirectory.appendingPathComponent("remote")
         let localDirectory = workDirectory.appendingPathComponent("local")
         let first = try makeTestFile(at: localDirectory.appendingPathComponent("a.bin"), size: 1_500_000)
         let second = try makeTestFile(at: localDirectory.appendingPathComponent("名字 with space.txt"), size: 1000)
+        try Data().write(to: localDirectory.appendingPathComponent("empty.bin"))
 
-        let remote = lrzszProcess(Lrzsz.receiveExecutable()!, arguments: ["-b", "-E"], directory: remoteDirectory)
+        let remote = lrzszProcess(TestLrzsz.receiveExecutable()!, arguments: ["-b", "-E"], directory: remoteDirectory)
         let bridge = TerminalBridge(
             remote: remote,
             modeFor: { direction in
                 XCTAssertEqual(direction, .remoteReceives)
-                return .send(files: [localDirectory.appendingPathComponent("a.bin"), localDirectory.appendingPathComponent("名字 with space.txt")])
-            },
-            executableFor: { _ in Lrzsz.sendExecutable()! }
+                return .send(files: [
+                    localDirectory.appendingPathComponent("a.bin"),
+                    localDirectory.appendingPathComponent("名字 with space.txt"),
+                    localDirectory.appendingPathComponent("empty.bin"),
+                ])
+            }
         )
         try runBridge(bridge)
 
@@ -180,6 +230,29 @@ final class ZmodemTransferTests: XCTestCase {
         XCTAssertEqual(remote.terminationStatus, 0)
         XCTAssertEqual(try Data(contentsOf: remoteDirectory.appendingPathComponent("a.bin")), first)
         XCTAssertEqual(try Data(contentsOf: remoteDirectory.appendingPathComponent("名字 with space.txt")), second)
+        XCTAssertEqual(try Data(contentsOf: remoteDirectory.appendingPathComponent("empty.bin")), Data())
+    }
+
+    func testUploadReturnsFollowingTerminalOutput() throws {
+        let remoteDirectory = workDirectory.appendingPathComponent("remote")
+        let localDirectory = workDirectory.appendingPathComponent("local")
+        let upload = try makeTestFile(at: localDirectory.appendingPathComponent("up.bin"), size: 1000)
+        let prompt = "PROMPT_AFTER_UPLOAD> "
+        let receiver = try XCTUnwrap(TestLrzsz.receiveExecutable())
+        let remote = Process()
+        remote.executableURL = URL(fileURLWithPath: "/bin/sh")
+        remote.arguments = ["-c", "'\(receiver.path)' -b -E; printf '%s' '\(prompt)'"]
+        remote.currentDirectoryURL = remoteDirectory
+        let bridge = TerminalBridge(
+            remote: remote,
+            modeFor: { _ in .send(files: [localDirectory.appendingPathComponent("up.bin")]) }
+        )
+        try runBridge(bridge)
+
+        XCTAssertEqual(bridge.transferStatus, 0)
+        XCTAssertEqual(try Data(contentsOf: remoteDirectory.appendingPathComponent("up.bin")), upload)
+        let terminal = bridge.queue.sync { String(decoding: bridge.terminalText, as: UTF8.self) }
+        XCTAssertTrue(terminal.contains(prompt), "Remote prompt missing from terminal: \(terminal.debugDescription)")
     }
 
     /// Full path through a real ssh connection with a remote pty, like the app.
@@ -209,33 +282,18 @@ final class ZmodemTransferTests: XCTestCase {
         let keepPTY = "; result=$?; sleep 1; exit \"$result\""
         let download = TerminalBridge(
             remote: try sshProcess(remoteCommand: "cd '\(remoteDirectory.path)' && sz down.bin" + keepPTY),
-            modeFor: { _ in .receive(into: localDirectory) },
-            executableFor: { _ in Lrzsz.receiveExecutable()! }
+            modeFor: { _ in .receive(into: localDirectory) }
         )
         try runBridge(download)
         XCTAssertEqual(download.transferStatus, 0)
         XCTAssertEqual(try Data(contentsOf: localDirectory.appendingPathComponent("down.bin")), original)
 
-        // Keep sz's stdout open just after its final OO so the remote prompt
-        // arrives while the transfer is still attached to the terminal.
-        let delayedSender = workDirectory.appendingPathComponent("delayed-sz")
-        let sender = try XCTUnwrap(Lrzsz.sendExecutable())
-        let wrapper = """
-        #!/bin/sh
-        "\(sender.path)" "$@"
-        result=$?
-        sleep 2
-        exit "$result"
-        """
-        try wrapper.write(to: delayedSender, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: delayedSender.path)
         let prompt = "OPEN_PROMPT_AFTER_RZ> "
         let uploadBridge = TerminalBridge(
             remote: try sshProcess(remoteCommand:
                 "cd '\(remoteDirectory.path)' && rz -E; result=$?; printf '\\n%s' '\(prompt)'; sleep 1; exit \"$result\""
             ),
-            modeFor: { _ in .send(files: [localDirectory.appendingPathComponent("up.bin")]) },
-            executableFor: { _ in delayedSender }
+            modeFor: { _ in .send(files: [localDirectory.appendingPathComponent("up.bin")]) }
         )
         try runBridge(uploadBridge)
         XCTAssertEqual(uploadBridge.transferStatus, 0)
@@ -245,17 +303,16 @@ final class ZmodemTransferTests: XCTestCase {
         XCTAssertTrue(terminal.contains(prompt), "Remote prompt missing from terminal: \(terminal.debugDescription)")
     }
 
-    func testCancelStopsLocalProcessAndAbortsRemote() throws {
+    func testCancelStopsTransferAndAbortsRemote() throws {
         let remoteDirectory = workDirectory.appendingPathComponent("remote")
         let localDirectory = workDirectory.appendingPathComponent("local")
         let source = remoteDirectory.appendingPathComponent("big.bin")
         try Data(repeating: 0x41, count: 16_000_000).write(to: source)
 
-        let remote = lrzszProcess(Lrzsz.sendExecutable()!, arguments: ["big.bin"], directory: remoteDirectory)
+        let remote = lrzszProcess(TestLrzsz.sendExecutable()!, arguments: ["big.bin"], directory: remoteDirectory)
         let bridge = TerminalBridge(
             remote: remote,
-            modeFor: { _ in .receive(into: localDirectory) },
-            executableFor: { _ in Lrzsz.receiveExecutable()! }
+            modeFor: { _ in .receive(into: localDirectory) }
         )
         try bridge.run()
         // Cancel once some data has moved.
@@ -269,7 +326,7 @@ final class ZmodemTransferTests: XCTestCase {
         }
         bridge.queue.sync { bridge.transfer?.cancel() }
         guard bridge.transferDone.wait(timeout: .now() + 5) == .success else {
-            return XCTFail("local process did not stop after cancellation")
+            return XCTFail("transfer did not finish after cancellation")
         }
         guard bridge.remoteDone.wait(timeout: .now() + 15) == .success else {
             remote.terminate()

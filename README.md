@@ -34,7 +34,7 @@ bash scripts/package-macos.sh
 
 ## rz / sz
 
-本机和远端都需要安装 `lrzsz`。在 macOS 上可以运行 `brew install lrzsz`。
+LiteSSH 内置 ZMODEM，本机不需要安装 `lrzsz`；远端仍需提供 `rz`/`sz` 命令。
 
 - 在远端执行 `sz 文件名`。LiteSSH 识别握手后，点状态栏里的「选择下载目录」。同名下载文件会自动改名。
 - 在远端执行 `rz`。点「选择上传文件」，或将文件拖入正在等待上传的终端。
@@ -42,4 +42,4 @@ bash scripts/package-macos.sh
 
 ## 测试
 
-`swift test` 验证 SSH 参数解析、会话配置及 ZMODEM。安装 `lrzsz` 后运行真实的双向传输和取消测试。`LITESSH_E2E_SSH_TARGET` 可指定共享本机临时目录的回环 SSH 测试连接。
+`swift test` 验证 SSH 参数解析、会话配置及 ZMODEM。安装 `lrzsz` 后运行与真实 `rz`/`sz` 进程互通的双向传输和取消测试，也可用 `LITESSH_TEST_LRZ` 和 `LITESSH_TEST_LSZ` 指定测试程序。`LITESSH_E2E_SSH_TARGET` 可指定共享本机临时目录的回环 SSH 测试连接。
