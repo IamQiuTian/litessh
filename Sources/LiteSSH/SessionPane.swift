@@ -75,11 +75,11 @@ struct SessionPane<SessionMenu: View>: View {
             .padding(4)
             .dropDestination(for: URL.self) { files, _ in
                 receivingDrop = false
-                guard selected, session.waitingFor == .remoteReceives else { return false }
-                return session.accept(files)
+                guard selected else { return false }
+                return session.dropFiles(files)
             } isTargeted: { receivingDrop = $0 }
             .overlay {
-                if selected && receivingDrop && session.waitingFor == .remoteReceives {
+                if selected && receivingDrop && session.canAcceptDroppedFiles {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(WorkspaceTheme.accent.opacity(0.12))
                         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(
@@ -101,7 +101,7 @@ struct SessionPane<SessionMenu: View>: View {
 
     private var status: some View {
         VStack(spacing: 0) {
-            if session.waitingFor != nil || session.transferring {
+            if session.waitingFor != nil || session.transferring || session.directUploadStarting {
                 transferTray
                 Rectangle().fill(WorkspaceTheme.divider).frame(height: 1)
             }
@@ -128,7 +128,7 @@ struct SessionPane<SessionMenu: View>: View {
 
     private var transferTray: some View {
         HStack(spacing: 11) {
-            if session.transferring {
+            if session.transferring || session.directUploadStarting {
                 ProgressView().controlSize(.small)
                     .frame(width: 30)
                     .accessibilityHidden(true)

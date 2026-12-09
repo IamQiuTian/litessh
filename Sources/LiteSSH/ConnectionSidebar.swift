@@ -146,12 +146,17 @@ struct ConnectionSidebar: View {
                           detail: profile.name.isEmpty ? "" : profile.displayTarget,
                           icon: profile.isFavorite ? "star.fill" : "server.rack",
                           selected: active) {
-            workspace.openSaved(profile)
+            if NSApp.currentEvent?.clickCount == 2 {
+                workspace.cloneSaved(profile)
+            } else {
+                workspace.openSaved(profile)
+            }
         }
         .help(profile.displayTarget)
         .contextMenu {
             Button("打开") { workspace.openSaved(profile) }
             Button("在新标签连接") { workspace.connect(profile) }
+            Button("克隆到相邻标签") { workspace.cloneSaved(profile) }
             Divider()
             Button(profile.isFavorite ? "取消收藏" : "收藏") { workspace.toggleFavorite(profile) }
             Button("编辑会话…") { edit(profile) }
