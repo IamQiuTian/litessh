@@ -1,38 +1,8 @@
 import Foundation
 
-/// Finds the lrzsz programs. Homebrew installs them as `rz`/`sz`, some
-/// distributions as `lrz`/`lsz`.
-public enum Lrzsz {
-    public static let searchDirectories = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"]
-
-    public static func receiveExecutable(searchDirectories: [String] = searchDirectories) -> URL? {
-        find(names: ["rz", "lrz"], in: searchDirectories)
-    }
-
-    public static func sendExecutable(searchDirectories: [String] = searchDirectories) -> URL? {
-        find(names: ["sz", "lsz"], in: searchDirectories)
-    }
-
-    private static func find(names: [String], in directories: [String]) -> URL? {
-        for directory in directories {
-            for name in names {
-                let path = directory + "/" + name
-                if FileManager.default.isExecutableFile(atPath: path) {
-                    return URL(fileURLWithPath: path)
-                }
-            }
-        }
-        return nil
-    }
-}
-
-/// Runs a local lrzsz process and bridges it with the remote side of the
-/// terminal: bytes from the remote go to its stdin, its stdout goes back to
-/// the remote. The caller owns the ssh connection and does the actual I/O
-/// through `receiveFromRemote(_:)` and `onSendToRemote`.
-///
-/// The caller must ignore SIGPIPE (the app does at launch) because the local
-/// process can exit while remote bytes are still being written to it.
+/// Speaks ZMODEM directly with the remote rz/sz process. Bytes from the
+/// remote are queued with `receiveFromRemote(_:)`; protocol bytes for the
+/// remote must be fully written by `onSendToRemote` before it returns.
 public final class ZmodemTransfer {
     public enum Mode: Equatable {
         /// Remote ran `sz`: receive files into this directory.
@@ -44,263 +14,645 @@ public final class ZmodemTransfer {
     public struct Progress: Equatable {
         public var bytesFromRemote: Int = 0
         public var bytesToRemote: Int = 0
-        /// Last status line lrzsz printed on stderr.
         public var message: String = ""
     }
 
-    public let mode: Mode
-    public private(set) var progress = Progress()
-    public private(set) var isCancelled = false
-    public private(set) var isFinished = false
-    public private(set) var downloadSaveError: String?
+    private struct TransferState {
+        var progress = Progress()
+        var cancelled = false
+        var finished = false
+        var saveError: String?
+        var writeFailed = false
+    }
 
-    /// Bytes the local rz/sz wants to send to the remote. Called on `callbackQueue`.
-    public var onSendToRemote: (([UInt8]) -> Void)?
-    /// Terminal output received after the final ZMODEM handshake.
+    public let mode: Mode
+
+    public var progress: Progress {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.progress
+    }
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.cancelled
+    }
+
+    public var isFinished: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.finished
+    }
+
+    public var downloadSaveError: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.saveError
+    }
+
+    /// Bytes the local ZMODEM endpoint wants to send to the remote. Called synchronously on the
+    /// protocol worker; the transport must write all bytes before returning so final handshake
+    /// bytes cannot still be queued when the transfer is marked finished.
+    public var onSendToRemote: (([UInt8]) -> Bool)?
+    /// Terminal output that arrived after the final ZMODEM handshake.
     public var onTrailingRemoteBytes: (([UInt8]) -> Void)?
     /// Called on `callbackQueue` whenever byte counts or the status line change.
     public var onProgress: ((Progress) -> Void)?
-    /// Called once on `callbackQueue` with the exit status of rz/sz after all its output was delivered.
+    /// Called once on `callbackQueue` after the transfer ends.
     public var onFinish: ((Int32) -> Void)?
 
-    private let process = Process()
-    private let stdinPipe = Pipe()
-    private let stdoutPipe = Pipe()
-    private let stderrPipe = Pipe()
-    private let writeQueue = DispatchQueue(label: "LiteSSH.zmodem.stdin")
+    private let input = ZmodemInput()
     private let callbackQueue: DispatchQueue
+    private let waitsForDownloadDestination: Bool
+    private let lock = NSLock()
+    private let destinationCondition = NSCondition()
+    private var state = TransferState()
+    private var finalDownloadDestination: URL?
     private var downloadDirectory: URL?
-    private var stderrText = ""
-    // lrzsz answers ZFIN with a zero-position hex ZFIN header.
-    private static let finishHeader: [UInt8] = [0x2a, 0x2a, 0x18, 0x42] + Array("0800000000022d".utf8) + [0x0d]
-    private var finishHeaderMatch = 0
-    private enum TransferEnd {
-        case transferring, waitingForOO, sawFirstO, finished
+    private var worker: Thread?
+    private lazy var wire = ZmodemWire(input: input) { [weak self] bytes in
+        self?.emit(bytes)
     }
-    private var transferEnd = TransferEnd.transferring
 
-    public init(mode: Mode, executable: URL, callbackQueue: DispatchQueue = .main) {
+    public init(mode: Mode, callbackQueue: DispatchQueue = .main, waitsForDownloadDestination: Bool = false) {
         self.mode = mode
         self.callbackQueue = callbackQueue
-        process.executableURL = executable
-        process.arguments = Self.arguments(for: mode)
-        process.standardInput = stdinPipe
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        self.waitsForDownloadDestination = waitsForDownloadDestination
     }
 
     deinit {
+        input.close()
         discardDownloadDirectory()
     }
 
-    /// -b binary, -e escape all control characters (safe through ssh and
-    /// terminal line disciplines), -E rename instead of overwriting existing
-    /// files, -vv print progress on stderr.
-    public static func arguments(for mode: Mode) -> [String] {
-        switch mode {
-        case .receive:
-            return ["-b", "-e", "-E", "-R", "-vv"]
-        case .send(let files):
-            return ["-b", "-e", "-vv", "--"] + files.map(\.path)
-        }
-    }
-
-    /// Starts rz/sz and feeds it the bytes that arrived since the ZMODEM header was seen.
+    /// Starts the transfer worker and feeds it the bytes that arrived since the ZMODEM header was seen.
     public func start(initialRemoteBytes: [UInt8]) throws {
         if case .receive(let destination) = mode {
-            // Some rz versions reject existing files with -R even when -E is set.
-            // Receive in an empty private directory, then move files into place.
             let staging = destination.appendingPathComponent(".litessh-\(UUID())", isDirectory: true)
             try FileManager.default.createDirectory(
                 at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
             )
             downloadDirectory = staging
-            process.currentDirectoryURL = staging
         }
-        do {
-            try process.run()
-        } catch {
-            discardDownloadDirectory()
-            throw error
+        input.append(initialRemoteBytes)
+        let worker = Thread { [weak self] in
+            self?.run()
         }
-
-        // Each pipe has one reader. In particular, stdout's EOF is delivered
-        // after its last protocol bytes even if the subprocess exited first.
-        let stdout = stdoutPipe.fileHandleForReading
-        let stderr = stderrPipe.fileHandleForReading
-        DispatchQueue.global(qos: .userInitiated).async { [weak self, process, callbackQueue] in
-            while case let data = stdout.availableData, !data.isEmpty {
-                callbackQueue.async { [weak self] in self?.handleStdout(data) }
-            }
-            process.waitUntilExit()
-            let status = process.terminationStatus
-            callbackQueue.async { [weak self] in self?.finish(status: status) }
-        }
-        DispatchQueue.global(qos: .utility).async { [weak self, callbackQueue] in
-            while case let data = stderr.availableData, !data.isEmpty {
-                callbackQueue.async { [weak self] in self?.handleStderr(data) }
-            }
-        }
-        receiveFromRemote(initialRemoteBytes)
+        worker.name = "LiteSSH ZMODEM"
+        worker.qualityOfService = .userInitiated
+        self.worker = worker
+        worker.start()
     }
 
-    /// Forwards remote output to rz/sz. Must be called on `callbackQueue`.
+    /// Queues remote output for the protocol worker. Thread-safe.
     public func receiveFromRemote(_ bytes: [UInt8]) {
-        guard !bytes.isEmpty, !isFinished, !isCancelled else {
+        guard !bytes.isEmpty else { return }
+        if isFinished {
+            if !isCancelled {
+                onTrailingRemoteBytes?(bytes)
+            }
             return
         }
-        progress.bytesFromRemote += bytes.count
-        onProgress?(progress)
-        switch (mode, transferEnd) {
-        case (_, .finished):
-            onTrailingRemoteBytes?(bytes)
-        case (.receive, .waitingForOO), (.receive, .sawFirstO):
-            receiveDownloadEnd(bytes[...])
-        case (.send, .transferring):
-            // Only look for ZFIN in the receiver's replies to avoid scanning
-            // the outgoing file data for the final OO.
-            if matchesFinishHeader(bytes) { transferEnd = .waitingForOO }
-            writeToLocal(bytes)
-        default:
-            writeToLocal(bytes)
+        lock.lock()
+        state.progress.bytesFromRemote += bytes.count
+        let current = state.progress
+        lock.unlock()
+        if !input.append(bytes) {
+            if !isCancelled {
+                onTrailingRemoteBytes?(bytes)
+            }
+            return
         }
+        onProgress?(current)
     }
 
-    private func writeToLocal(_ bytes: [UInt8]) {
-        let handle = stdinPipe.fileHandleForWriting
-        let data = Data(bytes)
-        writeQueue.async {
-            // Fails with EPIPE once rz/sz has exited; the remaining bytes are not needed then.
-            try? handle.write(contentsOf: data)
-        }
+    /// Supplies the final directory for a download that was started before the user chose one.
+    /// The worker may already be receiving into a temporary staging directory; completion waits
+    /// for this value so slow directory selection does not make the remote sender time out.
+    public func setDownloadDestination(_ url: URL) {
+        destinationCondition.lock()
+        finalDownloadDestination = url
+        destinationCondition.broadcast()
+        destinationCondition.unlock()
     }
 
-    /// Stops rz/sz and tells the remote to abort. Must be called on `callbackQueue`.
+    private func resolvedDownloadDestination(fallback: URL) -> URL {
+        destinationCondition.lock()
+        while waitsForDownloadDestination && finalDownloadDestination == nil && !isCancelled {
+            destinationCondition.wait(until: Date().addingTimeInterval(0.25))
+        }
+        let destination = finalDownloadDestination ?? fallback
+        destinationCondition.unlock()
+        return destination
+    }
+
+    /// Stops the transfer and tells the remote to abort. Thread-safe.
     public func cancel() {
-        guard !isFinished, !isCancelled else {
+        lock.lock()
+        guard !state.finished, !state.cancelled else {
+            lock.unlock()
             return
         }
-        isCancelled = true
-        if process.isRunning {
-            process.terminate()
-            // Some lrzsz builds continue waiting on stdin after SIGTERM.
-            callbackQueue.asyncAfter(deadline: .now() + .seconds(1)) { [process] in
-                guard process.isRunning else { return }
-                kill(process.processIdentifier, SIGKILL)
+        state.cancelled = true
+        lock.unlock()
+        input.close()
+        emit(ZmodemDetector.cancelSequence)
+    }
+
+    private func run() {
+        var status: Int32 = 1
+        do {
+            switch mode {
+            case .receive:
+                try receiveFiles()
+            case .send(let files):
+                try sendFiles(files)
             }
+            try throwIfCancelled()
+            status = 0
+        } catch {
+            status = 1
         }
-        onSendToRemote?(ZmodemDetector.cancelSequence)
+        finish(status: status)
     }
 
-    private func handleStdout(_ data: Data) {
-        progress.bytesToRemote += data.count
-        if !isCancelled {
-            let bytes = [UInt8](data)
-            switch (mode, transferEnd) {
-            case (.receive, .transferring):
-                if matchesFinishHeader(bytes) { waitForDownloadOO() }
-            case (.send, .waitingForOO), (.send, .sawFirstO):
-                observeUploadOO(bytes)
-            default:
-                break
-            }
-            // Set the handshake state before sending OO. The remote shell can
-            // resume as soon as it receives it, before local stdout closes.
-            onSendToRemote?(bytes)
+    private func emit(_ bytes: [UInt8]) {
+        guard !bytes.isEmpty else { return }
+        guard onSendToRemote?(bytes) == true else {
+            lock.lock()
+            state.writeFailed = true
+            lock.unlock()
+            input.close()
+            return
         }
-        onProgress?(progress)
-    }
-
-    private func matchesFinishHeader(_ bytes: [UInt8]) -> Bool {
-        for byte in bytes {
-            if byte == Self.finishHeader[finishHeaderMatch] {
-                finishHeaderMatch += 1
-            } else {
-                finishHeaderMatch = byte == Self.finishHeader[0] ? 1 : 0
-            }
-            if finishHeaderMatch == Self.finishHeader.count { return true }
-        }
-        return false
-    }
-
-    private func waitForDownloadOO() {
-        transferEnd = .waitingForOO
-        callbackQueue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
-            guard let self, !self.isFinished, !self.isCancelled,
-                  self.transferEnd != .finished else { return }
-            // Older sz builds can lose their final OO while resetting the
-            // remote PTY. A matching local ZFIN means all payloads passed CRC.
-            self.completeDownloadHandshake()
+        lock.lock()
+        state.progress.bytesToRemote += bytes.count
+        let current = state.progress
+        lock.unlock()
+        callbackQueue.async { [weak self] in
+            self?.onProgress?(current)
         }
     }
 
-    private func observeUploadOO(_ bytes: [UInt8]) {
-        for byte in bytes {
-            if byte == 0x4f, transferEnd == .sawFirstO {
-                transferEnd = .finished
-                return
-            }
-            transferEnd = byte == 0x4f ? .sawFirstO : .waitingForOO
+    private func setMessage(_ message: String) {
+        lock.lock()
+        state.progress.message = message
+        let current = state.progress
+        lock.unlock()
+        callbackQueue.async { [weak self] in
+            self?.onProgress?(current)
         }
     }
 
-    private func receiveDownloadEnd(_ bytes: ArraySlice<UInt8>) {
-        var remaining = bytes
-        if transferEnd == .waitingForOO, remaining.first == 0x4f {
-            transferEnd = .sawFirstO
-            remaining.removeFirst()
-        }
-        guard let next = remaining.first else { return }
-        if transferEnd == .sawFirstO {
-            if next == 0x4f {
-                remaining.removeFirst()
-            } else {
-                onTrailingRemoteBytes?([0x4f])
-            }
-        }
-        completeDownloadHandshake()
-        if !remaining.isEmpty {
-            onTrailingRemoteBytes?(Array(remaining))
-        }
+    private func throwIfCancelled() throws {
+        lock.lock()
+        let failed = state.writeFailed
+        lock.unlock()
+        if failed { throw ZmodemError.closed }
+        if isCancelled { throw ZmodemError.cancelled }
     }
 
-    private func completeDownloadHandshake() {
-        transferEnd = .finished
-        writeToLocal([0x4f, 0x4f])
-    }
+    // MARK: - Receive (remote sz -> local files)
 
-    private func handleStderr(_ data: Data) {
-        guard !isFinished else { return }
-        stderrText += String(decoding: data, as: UTF8.self)
-        // lrzsz redraws its progress line with "\r"; keep only the newest line.
-        let lines = stderrText.split(whereSeparator: { $0 == "\r" || $0 == "\n" })
-        if let last = lines.last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-            progress.message = String(last.trimmingCharacters(in: .whitespaces).prefix(160))
-            onProgress?(progress)
-        }
-        if stderrText.count > 4096 {
-            stderrText = String(stderrText.suffix(512))
-        }
-    }
+    private final class ReceivedFile {
+        let finalName: String
+        let temporaryURL: URL
+        let handle: FileHandle
+        var expectedSize: UInt64?
+        var count: UInt32 = 0
 
-    private func finish(status: Int32) {
-        isFinished = true
-        let handle = stdinPipe.fileHandleForWriting
-        writeQueue.async {
+        init(finalName: String, temporaryURL: URL, handle: FileHandle, expectedSize: UInt64?) {
+            self.finalName = finalName
+            self.temporaryURL = temporaryURL
+            self.handle = handle
+            self.expectedSize = expectedSize
+        }
+
+        func close() {
             try? handle.close()
         }
+    }
+
+    private func receiveFiles() throws {
+        var current: ReceivedFile?
+        defer {
+            if let current {
+                current.close()
+                try? FileManager.default.removeItem(at: current.temporaryURL)
+            }
+        }
+
+        sendReceiverInit()
+        while true {
+            try throwIfCancelled()
+            let frame = try wire.readFrame()
+            switch frame.type {
+            case ZmodemConstants.zrqinit:
+                sendReceiverInit()
+
+            case ZmodemConstants.zfile:
+                let packet = try wire.readSubpacket(header: frame.header)
+                guard packet.end == ZmodemConstants.zcrcw || packet.end == ZmodemConstants.zcrcq else {
+                    wire.sendFrame(ZmodemConstants.znak)
+                    continue
+                }
+                do {
+                    current = try openReceivedFile(packet.data)
+                    setMessage(current?.finalName ?? "")
+                    wire.sendCountedFrame(ZmodemConstants.zrpos, count: 0)
+                } catch {
+                    wire.sendFrame(ZmodemConstants.zskip)
+                    throw error
+                }
+
+            case ZmodemConstants.zdata:
+                guard let file = current else {
+                    _ = try discardDataFrame(header: frame.header)
+                    wire.sendCountedFrame(ZmodemConstants.zrpos, count: 0)
+                    continue
+                }
+                if frame.count != file.count {
+                    _ = try discardDataFrame(header: frame.header)
+                    wire.sendCountedFrame(ZmodemConstants.zrpos, count: file.count)
+                    continue
+                }
+                try receiveData(header: frame.header, into: file)
+
+            case ZmodemConstants.zeof:
+                guard let file = current else { continue }
+                if frame.count == file.count {
+                    file.close()
+                    current = nil
+                    setMessage("\(file.finalName) · \(ByteCountFormatter.string(fromByteCount: Int64(file.count), countStyle: .binary))")
+                    sendReceiverInit()
+                } else {
+                    wire.sendCountedFrame(ZmodemConstants.zrpos, count: file.count)
+                }
+
+            case ZmodemConstants.zfin:
+                if current != nil {
+                    throw ZmodemError.remoteAborted
+                }
+                wire.sendCountedFrame(ZmodemConstants.zfin, count: 0)
+                consumeOverAndOut()
+                return
+
+            case ZmodemConstants.znak:
+                wire.sendCountedFrame(ZmodemConstants.zrpos, count: current?.count ?? 0)
+
+            case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zferr:
+                throw ZmodemError.remoteAborted
+
+            default:
+                continue
+            }
+        }
+    }
+
+    private func sendReceiverInit() {
+        wire.sendFrame(ZmodemConstants.zrinit, flags: [0, 0, 0, ZmodemConstants.canfc32 | ZmodemConstants.canfdx | ZmodemConstants.canovio])
+    }
+
+    private func openReceivedFile(_ packet: [UInt8]) throws -> ReceivedFile {
+        guard let zero = packet.firstIndex(of: 0), zero > packet.startIndex else {
+            throw ZmodemError.unsafeFileName
+        }
+        let rawName = String(decoding: packet[..<zero], as: UTF8.self)
+        let separators = CharacterSet(charactersIn: "/\\")
+        let name = rawName.components(separatedBy: separators).last?.trimmingCharacters(in: .whitespaces) ?? ""
+        guard !name.isEmpty, name != ".", name != ".." else {
+            throw ZmodemError.unsafeFileName
+        }
+
+        var expectedSize: UInt64?
+        let metadataStart = packet.index(after: zero)
+        if metadataStart < packet.endIndex {
+            let metadataEnd = packet[metadataStart...].firstIndex(of: 0) ?? packet.endIndex
+            let metadata = String(decoding: packet[metadataStart..<metadataEnd], as: UTF8.self)
+            if let first = metadata.split(separator: " ").first {
+                expectedSize = UInt64(first)
+            }
+        }
+
+        guard let staging = downloadDirectory else {
+            throw ZmodemError.badFrame
+        }
+        var target = staging.appendingPathComponent(name)
+        var suffix = 1
+        while FileManager.default.fileExists(atPath: target.path) {
+            let base = target.deletingPathExtension().lastPathComponent
+            let ext = target.pathExtension
+            target = staging.appendingPathComponent(ext.isEmpty ? "\(base) (\(suffix))" : "\(base) (\(suffix)).\(ext)")
+            suffix += 1
+        }
+        guard FileManager.default.createFile(atPath: target.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw ZmodemError.badFrame
+        }
+        let handle = try FileHandle(forWritingTo: target)
+        return ReceivedFile(finalName: name, temporaryURL: target, handle: handle, expectedSize: expectedSize)
+    }
+
+    private func receiveData(header: UInt8, into file: ReceivedFile) throws {
+        while true {
+            try throwIfCancelled()
+            let packet = try wire.readSubpacket(header: header)
+            if !packet.data.isEmpty {
+                try file.handle.write(contentsOf: Data(packet.data))
+                file.count &+= UInt32(truncatingIfNeeded: packet.data.count)
+                if packet.data.count >= 8192 || file.count % 65_536 < UInt32(packet.data.count) {
+                    setMessage("\(file.finalName) · \(ByteCountFormatter.string(fromByteCount: Int64(file.count), countStyle: .binary))")
+                }
+            }
+            switch packet.end {
+            case ZmodemConstants.zcrcw:
+                wire.sendCountedFrame(ZmodemConstants.zack, count: file.count)
+                return
+            case ZmodemConstants.zcrce:
+                return
+            case ZmodemConstants.zcrcq:
+                wire.sendCountedFrame(ZmodemConstants.zack, count: file.count)
+            default:
+                continue
+            }
+        }
+    }
+
+    private func discardDataFrame(header: UInt8) throws -> UInt32 {
+        var discarded: UInt32 = 0
+        while true {
+            let packet = try wire.readSubpacket(header: header)
+            discarded &+= UInt32(truncatingIfNeeded: packet.data.count)
+            if packet.end == ZmodemConstants.zcrce || packet.end == ZmodemConstants.zcrcw {
+                return discarded
+            }
+        }
+    }
+
+    private func consumeOverAndOut() {
+        var sawFirst = false
+        let deadline = Date().addingTimeInterval(1.5)
+        while Date() < deadline {
+            guard let byte = try? input.readByte(timeout: max(0.01, deadline.timeIntervalSinceNow)) else { return }
+            if byte == 0x4f {
+                if sawFirst { return }
+                sawFirst = true
+            } else if byte != 0 {
+                sawFirst = false
+            }
+        }
+    }
+
+    // MARK: - Send (local files -> remote rz)
+
+    private enum SendFileResult {
+        case sent
+        case skipped
+    }
+
+    private func sendFiles(_ files: [URL]) throws {
+        guard !files.isEmpty else { throw ZmodemError.badFrame }
+        var receiverFlags: UInt8 = 0
+        var receiverBufferLength = 0
+        while true {
+            try throwIfCancelled()
+            let frame = try wire.readFrame()
+            if frame.type == ZmodemConstants.zrinit {
+                receiverFlags = frame.flags[3]
+                receiverBufferLength = Int(frame.flags[0]) | Int(frame.flags[1]) << 8
+                break
+            }
+            wire.sendFrame(ZmodemConstants.zrqinit)
+        }
+        let useCRC32 = (receiverFlags & ZmodemConstants.canfc32) != 0
+        let subpacketSize = receiverBufferLength == 0 ? 1024 : min(8192, receiverBufferLength)
+
+        for file in files {
+            try throwIfCancelled()
+            _ = try sendFile(file, useCRC32: useCRC32, subpacketSize: subpacketSize)
+        }
+
+        try sayGoodbye()
+    }
+
+    private func sendFile(_ file: URL, useCRC32: Bool, subpacketSize: Int) throws -> SendFileResult {
+        let name = file.lastPathComponent
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        guard let size = (attributes[.size] as? NSNumber)?.uint64Value else {
+            throw ZmodemError.badFrame
+        }
+        let mtime = (attributes[.modificationDate] as? Date).map { UInt32($0.timeIntervalSince1970) } ?? 0
+        let posixMode = (attributes[.posixPermissions] as? NSNumber)?.uint32Value ?? 0
+        let metadata = "\(size) \(String(mtime, radix: 8)) \(String(posixMode, radix: 8)) 0 0 0"
+        let packet = Array(name.utf8) + [0] + Array(metadata.utf8) + [0]
+
+        metadataLoop: while true {
+            try throwIfCancelled()
+            setMessage(name)
+            wire.sendFrame(ZmodemConstants.zfile, flags: [0, 0, 0, ZmodemConstants.zcbin], binary32: useCRC32)
+            wire.sendSubpacket(packet, end: ZmodemConstants.zcrcw, crc32: useCRC32)
+
+            while true {
+                let frame = try wire.readFrame()
+                switch frame.type {
+                case ZmodemConstants.zrpos:
+                    return try sendFileData(file, size: size, initialOffset: frame.count, useCRC32: useCRC32, subpacketSize: subpacketSize)
+                case ZmodemConstants.zskip:
+                    return .skipped
+                case ZmodemConstants.zrinit:
+                    // rz often retries ZRINIT while the user is still choosing files. Those
+                    // duplicate headers may already be queued here; they are not a negative
+                    // answer to the ZFILE we just sent.
+                    continue
+                case ZmodemConstants.znak:
+                    continue metadataLoop
+                case ZmodemConstants.zcrc:
+                    sendFileCRC(file, requestedLength: frame.count)
+                    continue
+                case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
+                    throw ZmodemError.remoteAborted
+                default:
+                    continue
+                }
+            }
+        }
+    }
+
+    private func sendFileCRC(_ file: URL, requestedLength: UInt32) {
+        var crc: UInt32 = 0xffff_ffff
+        if let handle = try? FileHandle(forReadingFrom: file) {
+            defer { try? handle.close() }
+            let fileSize = ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.uint64Value ?? 0
+            var remaining = requestedLength == 0 ? fileSize : UInt64(requestedLength)
+            while remaining > 0 {
+                let data = handle.readData(ofLength: Int(min(remaining, 65_536)))
+                guard !data.isEmpty else { break }
+                remaining -= UInt64(data.count)
+                for byte in data {
+                    crc = ZmodemCRC.update32(crc, byte: byte)
+                }
+            }
+        }
+        wire.sendCountedFrame(ZmodemConstants.zcrc, count: crc ^ 0xffff_ffff)
+    }
+
+    private func sendFileData(_ file: URL, size: UInt64, initialOffset: UInt32, useCRC32: Bool, subpacketSize: Int) throws -> SendFileResult {
+        var offset = initialOffset
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+
+        dataLoop: while true {
+            try throwIfCancelled()
+            handle.seek(toFileOffset: UInt64(offset))
+            wire.sendCountedFrame(ZmodemConstants.zdata, count: offset, binary32: useCRC32)
+            var bytesSinceAck = 0
+            var endedDataFrame = false
+
+            while UInt64(offset) < size {
+                try throwIfCancelled()
+                let wanted = min(subpacketSize, Int(size - UInt64(offset)))
+                let data = handle.readData(ofLength: wanted)
+                if data.isEmpty {
+                    throw ZmodemError.badFrame
+                }
+                let bytes = [UInt8](data)
+                offset &+= UInt32(truncatingIfNeeded: bytes.count)
+                bytesSinceAck += bytes.count
+                let atEOF = UInt64(offset) >= size
+                let end: UInt8
+                if atEOF {
+                    end = ZmodemConstants.zcrce
+                } else if bytesSinceAck >= 1_048_576 {
+                    end = ZmodemConstants.zcrcq
+                } else {
+                    end = ZmodemConstants.zcrcg
+                }
+                wire.sendSubpacket(bytes, end: end, crc32: useCRC32)
+                if atEOF {
+                    endedDataFrame = true
+                }
+                if UInt64(offset) % 131_072 < UInt64(bytes.count) {
+                    setMessage("\(file.lastPathComponent) · \(ByteCountFormatter.string(fromByteCount: Int64(offset), countStyle: .binary))")
+                }
+
+                if end == ZmodemConstants.zcrcq {
+                    switch try waitForDataAck(expected: offset) {
+                    case .continue:
+                        bytesSinceAck = 0
+                    case .resume(let position):
+                        offset = position
+                        continue dataLoop
+                    case .skip:
+                        return .skipped
+                    }
+                }
+            }
+
+            if UInt64(offset) >= size {
+                if !endedDataFrame {
+                    wire.sendSubpacket([], end: ZmodemConstants.zcrce, crc32: useCRC32)
+                }
+                while true {
+                    try throwIfCancelled()
+                    wire.sendCountedFrame(ZmodemConstants.zeof, count: offset, binary32: useCRC32)
+                    let frame = try wire.readFrame()
+                    switch frame.type {
+                    case ZmodemConstants.zrinit:
+                        setMessage("\(file.lastPathComponent) · \(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .binary))")
+                        return .sent
+                    case ZmodemConstants.zrpos:
+                        offset = frame.count
+                        continue dataLoop
+                    case ZmodemConstants.zskip:
+                        return .skipped
+                    case ZmodemConstants.zack:
+                        continue
+                    case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
+                        throw ZmodemError.remoteAborted
+                    default:
+                        continue
+                    }
+                }
+            }
+        }
+    }
+
+    private enum DataAck {
+        case `continue`
+        case resume(UInt32)
+        case skip
+    }
+
+    private func waitForDataAck(expected: UInt32) throws -> DataAck {
+        while true {
+            let frame = try wire.readFrame()
+            switch frame.type {
+            case ZmodemConstants.zack:
+                if frame.count == expected { return .continue }
+            case ZmodemConstants.zrpos:
+                if frame.count == expected { return .continue }
+                return .resume(frame.count)
+            case ZmodemConstants.zskip:
+                return .skip
+            case ZmodemConstants.zrinit:
+                throw ZmodemError.remoteAborted
+            case ZmodemConstants.zcan, ZmodemConstants.zabort, ZmodemConstants.zfin, ZmodemConstants.zferr:
+                throw ZmodemError.remoteAborted
+            default:
+                continue
+            }
+        }
+    }
+
+    private func sayGoodbye() throws {
+        while true {
+            try throwIfCancelled()
+            wire.sendCountedFrame(ZmodemConstants.zfin, count: 0)
+            let frame = try wire.readFrame()
+            switch frame.type {
+            case ZmodemConstants.zfin:
+                emit([0x4f, 0x4f])
+                return
+            case ZmodemConstants.zcan, ZmodemConstants.zabort:
+                throw ZmodemError.remoteAborted
+            default:
+                continue
+            }
+        }
+    }
+
+    // MARK: - Completion
+
+    private func finish(status: Int32) {
         var result = status
         if status == 0, !isCancelled,
-           case .receive(let destination) = mode, let staging = downloadDirectory {
+           case .receive(let fallback) = mode, let staging = downloadDirectory {
+            let destination = resolvedDownloadDestination(fallback: fallback)
             do {
                 try saveDownloads(from: staging, to: destination)
             } catch {
-                downloadSaveError = error.localizedDescription
+                lock.lock()
+                state.saveError = error.localizedDescription
+                lock.unlock()
                 result = 1
             }
         }
+        lock.lock()
+        guard !state.finished else {
+            lock.unlock()
+            return
+        }
+        state.finished = true
+        lock.unlock()
+        let trailing = input.closeAndDrain()
         discardDownloadDirectory()
-        onFinish?(result)
+        callbackQueue.async { [weak self] in
+            guard let self else { return }
+            if !trailing.isEmpty {
+                self.onTrailingRemoteBytes?(trailing)
+            }
+            self.onFinish?(result)
+        }
     }
 
     private func discardDownloadDirectory() {
