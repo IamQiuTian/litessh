@@ -1,2 +1,2 @@
-48b58827abcc1ac11b7184d0246037f03a804849910a5c4ed1b5ca0360d0e9bd  LiteSSH-0.3.0-macOS-universal.zip
-7dee123afb196969c5bee32ccb873bc94b94a86e569a3ec5f6bfadc28c4e995e  LiteSSH-0.3.0-source.zip
+72574354f95ea9afeb9aa242204d8d5bce05ba90e0ce70e933a201c6c6ac9f2a  LiteSSH-0.3.1-macOS-universal.zip
+9acb264b7cbcdfa554c5ad6ae474a03189617a87404420961b5558730712acb7  LiteSSH-0.3.1-source.zip
