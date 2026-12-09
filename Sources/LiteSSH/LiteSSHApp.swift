@@ -126,13 +126,27 @@ final class Workspace: ObservableObject {
         start(profile)
     }
 
+    func clone(_ session: SSHSession) {
+        guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        let profile = profiles.first { $0.id == session.profile.id } ?? session.profile
+        start(profile, insertingAt: index + 1)
+    }
+
+    func cloneSaved(_ profile: SessionProfile) {
+        if let index = sessions.lastIndex(where: { $0.profile.id == profile.id }) {
+            start(profile, insertingAt: index + 1)
+        } else {
+            start(profile)
+        }
+    }
+
     func reconnect(_ session: SSHSession) {
         guard session.disconnected, let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         let profile = profiles.first { $0.id == session.profile.id } ?? session.profile
         start(profile, replacingAt: index)
     }
 
-    private func start(_ profile: SessionProfile, replacingAt index: Int? = nil) {
+    private func start(_ profile: SessionProfile, replacingAt index: Int? = nil, insertingAt insertionIndex: Int? = nil) {
         if let invalid = profile.validationError() {
             error = invalid
             return
@@ -146,6 +160,8 @@ final class Workspace: ObservableObject {
             if let index {
                 sessionObservers[sessions[index].id] = nil
                 sessions[index] = session
+            } else if let insertionIndex {
+                sessions.insert(session, at: min(max(insertionIndex, 0), sessions.count))
             } else {
                 sessions.append(session)
             }

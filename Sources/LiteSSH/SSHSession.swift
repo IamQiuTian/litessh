@@ -14,6 +14,7 @@ final class SSHSession: Identifiable, ObservableObject {
     @Published private(set) var waitingFor: ZmodemDirection?
     @Published private(set) var transferring = false
     @Published private(set) var transferStatus = ""
+    @Published private(set) var directUploadStarting = false
 
     private lazy var process = LocalProcess(delegate: self)
     private var detector = ZmodemDetector()
@@ -25,6 +26,13 @@ final class SSHSession: Identifiable, ObservableObject {
     private var passwordPromptDetector = PasswordPromptDetector()
     private var injectedSavedPassword = false
     private var processWriter: SerialFileDescriptorWriter?
+    private var queuedDirectUploadFiles: [URL]?
+    private var directUploadRequest: UUID?
+
+    var canAcceptDroppedFiles: Bool {
+        guard !disconnected, process.running, !transferring, !directUploadStarting else { return false }
+        return waitingFor == nil || waitingFor == .remoteReceives
+    }
 
     init(profile: SessionProfile) {
         self.profile = profile
@@ -118,6 +126,32 @@ final class SSHSession: Identifiable, ObservableObject {
     }
 
     @discardableResult
+    func dropFiles(_ files: [URL]) -> Bool {
+        if waitingFor == .remoteReceives {
+            return accept(files)
+        }
+        guard canAcceptDroppedFiles else { return false }
+        guard files.allSatisfy({ $0.isFileURL && (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }) else {
+            transferStatus = "请选择常规文件"
+            return false
+        }
+        let request = UUID()
+        queuedDirectUploadFiles = files
+        directUploadRequest = request
+        directUploadStarting = true
+        transferStatus = "正在启动远端 rz"
+        writeAsyncToProcess(Array("rz\r".utf8))
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(10)) { [weak self] in
+            guard let self, self.directUploadRequest == request else { return }
+            self.queuedDirectUploadFiles = nil
+            self.directUploadRequest = nil
+            self.directUploadStarting = false
+            self.transferStatus = "无法启动上传：远端未进入 rz"
+        }
+        return true
+    }
+
+    @discardableResult
     func accept(_ files: [URL]) -> Bool {
         guard let direction = waitingFor, let first = files.first else { return false }
         if direction == .remoteSends {
@@ -191,10 +225,15 @@ final class SSHSession: Identifiable, ObservableObject {
         } else if let transfer {
             transferStatus = "正在取消"
             transfer.cancel()
+        } else if directUploadStarting {
+            clearQueuedDirectUpload()
+            writeAsyncToProcess([0x03])
+            transferStatus = "传输已取消"
         }
     }
 
     private func abortPending(_ message: String) {
+        clearQueuedDirectUpload()
         clearPending()
         if let transfer {
             transfer.cancel()
@@ -206,6 +245,12 @@ final class SSHSession: Identifiable, ObservableObject {
 
     private func writeAsyncToProcess(_ bytes: [UInt8]) {
         processWriter?.writeAsync(bytes)
+    }
+
+    private func clearQueuedDirectUpload() {
+        queuedDirectUploadFiles = nil
+        directUploadRequest = nil
+        directUploadStarting = false
     }
 
     private func clearPending() {
@@ -277,6 +322,9 @@ extension SSHSession: LocalProcessDelegate {
                     clearPending()
                     return
                 }
+            } else if let files = queuedDirectUploadFiles {
+                clearQueuedDirectUpload()
+                _ = accept(files)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(60)) { [weak self] in
                 guard let self, self.pendingID == request else { return }
@@ -294,7 +342,7 @@ extension SSHSession: TerminalViewDelegate {
     }
 
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
-        if transferring || waitingFor != nil {
+        if transferring || waitingFor != nil || directUploadStarting {
             if data.elementsEqual([0x03]) { cancelTransfer() }
         } else {
             writeAsyncToProcess(Array(data))

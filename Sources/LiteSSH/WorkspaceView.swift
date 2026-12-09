@@ -1,3 +1,4 @@
+import AppKit
 import LiteSSHCore
 import SwiftUI
 
@@ -101,7 +102,11 @@ struct WorkspaceView: View {
                     HStack(spacing: 5) {
                         ForEach(workspace.sessions) { session in
                             SessionTab(session: session, selected: workspace.selectedID == session.id) {
-                                workspace.select(session)
+                                if NSApp.currentEvent?.clickCount == 2 {
+                                    workspace.clone(session)
+                                } else {
+                                    workspace.select(session)
+                                }
                             } close: {
                                 workspace.close(session)
                             }
@@ -188,6 +193,7 @@ struct WorkspaceView: View {
                 .disabled(session.transferring || session.waitingFor != nil)
         }
         Button("在新标签连接") { workspace.connect(session.profile) }
+        Button("克隆到相邻标签") { workspace.clone(session) }
         Divider()
         if let profile = workspace.profiles.first(where: { $0.id == session.profile.id }) {
             Button("编辑会话…") { editing = profile }
